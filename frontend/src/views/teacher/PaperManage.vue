@@ -20,14 +20,14 @@
       <!-- 表格 -->
       <el-table :data="tableData" border stripe v-loading="loading">
         <el-table-column v-if="!isMobile" prop="id" label="ID" width="60" />
-        <el-table-column prop="title" label="试卷名称" min-width="180" />
-        <el-table-column prop="description" label="描述" show-overflow-tooltip />
-        <el-table-column prop="totalScore" label="总分" width="80" />
-        <el-table-column prop="passScore" label="及格分" width="80" />
-        <el-table-column prop="questionCount" label="题目数" width="80" />
-        <el-table-column prop="creatorName" label="创建者" width="100" />
-        <el-table-column prop="createTime" label="创建时间" width="170" />
-        <el-table-column label="操作" width="250" fixed="right">
+        <el-table-column prop="title" label="试卷名称" min-width="140" />
+        <el-table-column v-if="!isMobile" prop="description" label="描述" show-overflow-tooltip />
+        <el-table-column prop="totalScore" label="总分" width="70" />
+        <el-table-column v-if="!isMobile" prop="passScore" label="及格分" width="80" />
+        <el-table-column v-if="!isMobile" prop="questionCount" label="题目数" width="80" />
+        <el-table-column v-if="!isMobile" prop="creatorName" label="创建者" width="100" />
+        <el-table-column v-if="!isMobile" prop="createTime" label="创建时间" width="170" />
+        <el-table-column label="操作" :width="isMobile ? 110 : 250" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" link @click="viewQuestions(row)">查看题目</el-button>
             <el-button type="warning" link @click="openDialog(row)">编辑</el-button>
