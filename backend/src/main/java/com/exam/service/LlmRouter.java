@@ -6,25 +6,28 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.http.*;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestTemplate;
 
 import java.util.*;
 
 /**
- * LLM路由服务
- * 根据任务类型自动选择最合适的模型和参数，统一管理所有LLM调用。
+ * LLM 路由服务：按任务级别选模型，统一处理重试、JSON 模式与错误翻译。
  *
- * 策略：
- * - 轻量任务（错题讲解、简单对话）→ 使用轻量模型，快速响应
- * - 标准任务（多轮对话、知识问答）→ 使用标准模型，平衡质量与速度
- * - 重度任务（生成试卷、复杂分析）→ 使用高能力模型，保证质量
+ * <p>级别：LIGHT（讲解、自检）／STANDARD（对话）／HEAVY（出卷），
+ * 每级可配 model、max_tokens、temperature、timeout。
  *
- * 每个级别可配置不同的模型名称、max_tokens、temperature、timeout。
- * 如果某级别未配置，自动降级到默认配置。
+ * <p>这一层解决三个实际问题：
+ * <ul>
+ *   <li><b>偶发失败</b>——429 与 5xx 是常态，不重试等于把一次抖动变成一次失败</li>
+ *   <li><b>JSON 不合规</b>——出卷类任务开 JSON 模式，把"多说一句话"的概率压下去</li>
+ *   <li><b>错误看不懂</b>——把 401/429/额度不足翻译成能照着处理的提示</li>
+ * </ul>
  */
 @Slf4j
 @Service
@@ -44,6 +47,14 @@ public class LlmRouter {
 
     @Value("${app.ai.default-timeout:60}")
     private int defaultTimeout;
+
+    /** 可重试的次数（不含首次）。0 表示不重试 */
+    @Value("${app.ai.retries:2}")
+    private int retries;
+
+    /** 是否默认对结构化任务开启 JSON 模式 */
+    @Value("${app.ai.json-mode:true}")
+    private boolean jsonModeEnabled;
 
     // === 轻量级 ===
     @Value("${app.ai.light.model:${app.ai.default-model}}")
@@ -78,7 +89,8 @@ public class LlmRouter {
     @Value("${app.ai.heavy.max-tokens:4096}")
     private int heavyMaxTokens;
 
-    @Value("${app.ai.heavy.temperature:0.8}")
+    /** 出卷需要稳定，温度比对话低一些 */
+    @Value("${app.ai.heavy.temperature:0.6}")
     private double heavyTemperature;
 
     @Value("${app.ai.heavy.timeout:300}")
@@ -86,21 +98,12 @@ public class LlmRouter {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    /**
-     * 任务级别枚举
-     */
+    /** 任务级别 */
     public enum TaskLevel {
-        /** 轻量：错题讲解、简单问答 */
-        LIGHT,
-        /** 标准：多轮对话、知识问答 */
-        STANDARD,
-        /** 重度：生成试卷、复杂分析 */
-        HEAVY
+        LIGHT, STANDARD, HEAVY
     }
 
-    /**
-     * 模型调用结果
-     */
+    /** 模型调用结果 */
     @Data
     public static class LlmResult {
         private boolean success;
@@ -108,13 +111,15 @@ public class LlmRouter {
         private String error;
         private String usedModel;
         private long elapsedMs;
+        private int attempts;
 
-        public static LlmResult ok(String content, String model, long elapsedMs) {
+        public static LlmResult ok(String content, String model, long elapsedMs, int attempts) {
             LlmResult r = new LlmResult();
             r.success = true;
             r.content = content;
             r.usedModel = model;
             r.elapsedMs = elapsedMs;
+            r.attempts = attempts;
             return r;
         }
 
@@ -127,45 +132,12 @@ public class LlmRouter {
     }
 
     /**
-     * 根据任务级别调用LLM
-     *
-     * @param level        任务级别
-     * @param messages     消息列表（含system/user/assistant）
-     * @param systemPrompt 系统提示词（可选，会插入到消息最前面）
-     * @return 调用结果
+     * 普通调用。
      */
     public LlmResult call(TaskLevel level, List<Map<String, String>> messages, String systemPrompt) {
-        if (!enabled) {
-            return LlmResult.fail("AI功能未启用");
-        }
-
-        ModelConfig config = resolveConfig(level);
-        log.info("LLM路由: level={}, model={}, maxTokens={}, temperature={}",
-                level, config.model, config.maxTokens, config.temperature);
-
-        long start = System.currentTimeMillis();
-        try {
-            String content = doCall(config, messages, systemPrompt);
-            long elapsed = System.currentTimeMillis() - start;
-            log.info("LLM调用成功: level={}, model={}, elapsed={}ms, contentLen={}",
-                    level, config.model, elapsed, content.length());
-            return LlmResult.ok(content, config.model, elapsed);
-        } catch (BusinessException e) {
-            long elapsed = System.currentTimeMillis() - start;
-            log.warn("LLM调用业务异常: level={}, model={}, elapsed={}ms, error={}",
-                    level, config.model, elapsed, e.getMessage());
-            return LlmResult.fail(e.getMessage());
-        } catch (Exception e) {
-            long elapsed = System.currentTimeMillis() - start;
-            log.error("LLM调用失败: level={}, model={}, elapsed={}ms",
-                    level, config.model, elapsed, e);
-            return LlmResult.fail("AI服务调用失败: " + e.getMessage());
-        }
+        return call(level, messages, systemPrompt, false);
     }
 
-    /**
-     * 根据任务级别调用LLM（简化版，单条用户消息）
-     */
     public LlmResult call(TaskLevel level, String systemPrompt, String userMessage) {
         Map<String, String> userMsg = new HashMap<>();
         userMsg.put("role", "user");
@@ -174,17 +146,174 @@ public class LlmRouter {
     }
 
     /**
-     * 是否启用
+     * 结构化输出调用：强制模型返回 JSON 对象。
+     *
+     * <p>出卷、出答案这类任务只要模型多说一句「好的，以下是…」，整批就要重新生成。
+     * 开 JSON 模式能显著降低这种概率。
+     *
+     * <p>并非所有模型/网关都支持该参数，收到 400 时自动降级一次不带该参数的重试。
      */
+    public LlmResult callJson(TaskLevel level, List<Map<String, String>> messages, String systemPrompt) {
+        return call(level, messages, systemPrompt, jsonModeEnabled);
+    }
+
+    private LlmResult call(TaskLevel level, List<Map<String, String>> messages,
+                           String systemPrompt, boolean jsonMode) {
+        if (!enabled) {
+            return LlmResult.fail("AI 功能未启用：请在环境变量中设置 AI_ENABLED=true");
+        }
+        if (defaultApiKey == null || defaultApiKey.isBlank() || defaultApiKey.startsWith("${")) {
+            return LlmResult.fail("AI 功能已启用但未配置 AI_API_KEY，请在环境变量中填写后再试");
+        }
+
+        ModelConfig config = resolveConfig(level);
+        log.info("LLM路由: level={}, model={}, maxTokens={}, temperature={}, jsonMode={}",
+                level, config.model, config.maxTokens, config.temperature, jsonMode);
+
+        long start = System.currentTimeMillis();
+        int attempts = Math.max(1, retries + 1);
+        String lastError = null;
+        boolean useJson = jsonMode;
+
+        for (int attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                String content = doCall(config, messages, systemPrompt, useJson);
+                long elapsed = System.currentTimeMillis() - start;
+                log.info("LLM调用成功: level={}, model={}, attempt={}, elapsed={}ms, contentLen={}",
+                        level, config.model, attempt, elapsed, content.length());
+                return LlmResult.ok(content, config.model, elapsed, attempt);
+
+            } catch (BusinessException e) {
+                // 业务异常（如返回为空）不重试，重试也是同样结果
+                lastError = e.getMessage();
+                log.warn("LLM调用业务异常: level={}, attempt={}, error={}", level, attempt, lastError);
+                return LlmResult.fail(lastError);
+
+            } catch (Exception e) {
+                // JSON 模式不被支持时，降级为普通模式重试一次
+                if (useJson && isBadRequest(e)) {
+                    log.warn("模型不支持 JSON 模式，降级重试: {}", e.getMessage());
+                    useJson = false;
+                    attempt--;   // 这次不算数
+                    attempts = Math.min(attempts + 1, retries + 2);
+                    continue;
+                }
+
+                lastError = translateError(e);
+                boolean retryable = isRetryable(e);
+
+                if (!retryable || attempt == attempts) {
+                    log.error("LLM调用失败: level={}, model={}, attempt={}, retryable={}",
+                            level, config.model, attempt, retryable, e);
+                    break;
+                }
+
+                long backoff = backoffMillis(attempt);
+                log.warn("LLM调用失败将重试: level={}, attempt={}/{}, {}ms后重试, 原因={}",
+                        level, attempt, attempts, backoff, lastError);
+                sleepQuietly(backoff);
+            }
+        }
+
+        return LlmResult.fail(lastError != null ? lastError : "AI 服务调用失败");
+    }
+
+    /**
+     * 429、5xx、超时/连接中断都值得重试；4xx（除 429）重试没有意义。
+     */
+    static boolean isRetryable(Exception e) {
+        if (e instanceof ResourceAccessException) {
+            return true;
+        }
+        if (e instanceof HttpServerErrorException) {
+            return true;
+        }
+        if (e instanceof HttpClientErrorException clientError) {
+            return clientError.getStatusCode().value() == 429;
+        }
+        String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
+        return msg.contains("timed out") || msg.contains("timeout")
+                || msg.contains("connection reset") || msg.contains("broken pipe");
+    }
+
+    static boolean isBadRequest(Exception e) {
+        return e instanceof HttpClientErrorException clientError
+                && clientError.getStatusCode().value() == 400;
+    }
+
+    /** 指数退避：0.8s、1.6s、3.2s……上限 4s */
+    static long backoffMillis(int attempt) {
+        return Math.min(4000L, 800L * (1L << Math.min(attempt - 1, 3)));
+    }
+
+    /**
+     * 把底层异常翻译成用户能照着处理的提示。
+     *
+     * <p>直接抛 "AI服务调用失败: 401 Unauthorized" 对使用者毫无帮助，
+     * 他不知道是自己 key 错了、模型没开通，还是余额不足。
+     */
+    static String translateError(Exception e) {
+        if (e instanceof HttpClientErrorException clientError) {
+            int code = clientError.getStatusCode().value();
+            String body = clientError.getResponseBodyAsString();
+            return switch (code) {
+                case 400 -> "AI 服务拒绝请求（400）" + extractMessage(body)
+                        + "，可能是模型名称不正确或该模型不支持当前参数";
+                case 401 -> "AI 服务认证失败（401）：请检查 AI_API_KEY 是否正确、是否已过期";
+                case 403 -> "AI 服务无权访问（403）：请确认该模型已在控制台开通";
+                case 404 -> "AI 接口地址不存在（404）：请检查 AI_API_URL 是否填写正确";
+                case 429 -> "AI 服务触发限流（429）：请稍后重试或降低调用频率";
+                default -> {
+                    if (code == 402 || body != null && (body.contains("quota") || body.contains("余额"))) {
+                        yield "AI 服务额度不足：请检查账户余额或免费额度是否用尽";
+                    }
+                    yield "AI 服务返回错误（" + code + "）" + extractMessage(body);
+                }
+            };
+        }
+        if (e instanceof HttpServerErrorException) {
+            return "AI 服务暂时不可用（5xx），请稍后重试";
+        }
+        if (e instanceof ResourceAccessException) {
+            return "AI 服务连接超时，可能是网络不稳定或模型响应过慢，请稍后重试";
+        }
+        return "AI 服务调用失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+    }
+
+    /** 从错误响应体里抠出上游给的可读信息，截断避免刷屏 */
+    private static String extractMessage(String body) {
+        if (body == null || body.isBlank()) {
+            return "";
+        }
+        String trimmed = body.trim();
+        int idx = trimmed.indexOf("\"message\"");
+        if (idx > 0) {
+            String rest = trimmed.substring(idx + 9);
+            int start = rest.indexOf('"');
+            int end = rest.indexOf('"', start + 1);
+            if (start >= 0 && end > start) {
+                String msg = rest.substring(start + 1, end);
+                return "：" + (msg.length() > 120 ? msg.substring(0, 120) + "…" : msg);
+            }
+        }
+        return "";
+    }
+
     public boolean isEnabled() {
         return enabled;
     }
 
+    /** 当前级别使用的模型名，用于状态展示（不泄露 key） */
+    public String modelName(TaskLevel level) {
+        if (!enabled) {
+            return "未配置";
+        }
+        ModelConfig config = resolveConfig(level);
+        return config.model == null || config.model.isBlank() ? "未配置" : config.model;
+    }
+
     // ==================== 内部方法 ====================
 
-    /**
-     * 解析任务级别对应的模型配置
-     */
     private ModelConfig resolveConfig(TaskLevel level) {
         ModelConfig config = new ModelConfig();
         config.apiUrl = defaultApiUrl;
@@ -213,11 +342,8 @@ public class LlmRouter {
         return config;
     }
 
-    /**
-     * 实际调用LLM API
-     */
-    private String doCall(ModelConfig config, List<Map<String, String>> messages, String systemPrompt) throws Exception {
-        // 构建消息列表
+    private String doCall(ModelConfig config, List<Map<String, String>> messages,
+                          String systemPrompt, boolean jsonMode) throws Exception {
         List<Map<String, String>> allMessages = new ArrayList<>();
 
         if (systemPrompt != null && !systemPrompt.isEmpty()) {
@@ -227,49 +353,65 @@ public class LlmRouter {
             allMessages.add(sysMsg);
         }
 
-        // 对话历史（最多保留最近20条消息）
         int start = Math.max(0, messages.size() - 20);
         allMessages.addAll(messages.subList(start, messages.size()));
 
-        // 构建请求体
         Map<String, Object> requestBody = new HashMap<>();
         requestBody.put("model", config.model);
         requestBody.put("max_tokens", config.maxTokens);
         requestBody.put("temperature", config.temperature);
         requestBody.put("messages", allMessages);
 
-        // 设置超时
+        if (jsonMode) {
+            requestBody.put("response_format", Map.of("type", "json_object"));
+        }
+
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(15000);
         factory.setReadTimeout(config.timeout * 1000);
         RestTemplate restTemplate = new RestTemplate(factory);
 
-        // 构建请求头
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.setBearerAuth(config.apiKey);
 
         HttpEntity<String> entity = new HttpEntity<>(objectMapper.writeValueAsString(requestBody), headers);
 
-        // 发送请求
         ResponseEntity<String> response = restTemplate.exchange(
                 config.apiUrl, HttpMethod.POST, entity, String.class);
 
-        // 解析响应
         JsonNode root = objectMapper.readTree(response.getBody());
-        JsonNode msgNode = root.path("choices").path(0).path("message");
 
-        // 优先取 content；若为空则取 reasoning（兼容 Qwen3 思维链模型）
-        String content = msgNode.path("content").asText("");
-        if (content == null || content.isEmpty()) {
-            content = msgNode.path("reasoning").asText("");
+        // 记录 token 用量：出卷是重活，成本要看得见
+        JsonNode usage = root.path("usage");
+        if (!usage.isMissingNode()) {
+            log.info("LLM用量: prompt={}, completion={}, total={}",
+                    usage.path("prompt_tokens").asInt(0),
+                    usage.path("completion_tokens").asInt(0),
+                    usage.path("total_tokens").asInt(0));
         }
 
-        if (content.isEmpty()) {
-            throw new BusinessException("AI模型返回为空，请检查模型是否正常运行");
+        JsonNode msgNode = root.path("choices").path(0).path("message");
+        String content = msgNode.path("content").asText("");
+
+        if (content == null || content.isBlank()) {
+            // 思维链模型可能只在 reasoning 里有内容。那是思考过程，不是答案，
+            // 当作正文返回会让解析层拿到一堆散文并报"格式错误"，掩盖真正的原因。
+            String finishReason = root.path("choices").path(0).path("finish_reason").asText("");
+            throw new BusinessException("AI 返回内容为空"
+                    + (finishReason.isEmpty() ? "" : "（finish_reason=" + finishReason + "）")
+                    + "，可能是 max_tokens 过小或模型不支持该参数");
         }
 
         return content;
+    }
+
+    private void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private boolean isEmpty(String s) {

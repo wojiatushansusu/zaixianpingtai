@@ -8,11 +8,24 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * AI试卷生成服务
- * 通过 LlmRouter 调用高能力模型（HEAVY级别）生成结构化试题数据（JSON格式）。
- * 生成试卷是重度任务，自动使用更大的max_tokens和更长的timeout。
+ * AI 试卷生成服务。
+ *
+ * <p>一次生成要走四道关，缺一道就会让错误答案进试卷：
+ * <ol>
+ *   <li><b>解析</b>——模型输出常带废话，靠 {@link LlmJson} 按括号配对截取</li>
+ *   <li><b>归一化</b>——把 true/正确/AC 这类写法转成系统认的格式，
+ *       否则会被当成"格式错误"整题剔除（{@link AiAnswerNormalizer}）</li>
+ *   <li><b>去重</b>——同批内重复、与已有题库重复，都要挡掉</li>
+ *   <li><b>结构校验</b>——选项缺失、答案指向不存在的选项（{@link AiQuestionValidator}）</li>
+ * </ol>
+ * 过完这四关，还有一道语义自检 {@link AnswerSelfCheckService}：让模型重做一遍比对答案。
+ *
+ * <p>任何一道关口的剔除都会被记录下来，返回给前端时明确告知「要 10 道、实际合格 7 道」，
+ * 而不是悄悄按 7 道出卷——学生拿到的卷子少了两题，比报错更糟。
  */
 @Slf4j
 @Service
@@ -25,6 +38,9 @@ public class AiPaperGeneratorService {
     /** 剔除比例低于此值时不再重试，避免为极少数瑕疵多花一次调用 */
     private static final double RETRY_THRESHOLD = 0.25;
 
+    /** 从用户要求里抠「10 道」「5题」这类数量，用于事后核对够不够 */
+    private static final Pattern COUNT_PATTERN = Pattern.compile("(\\d+)\\s*(道|题|个)");
+
     private final LlmRouter llmRouter;
     private final AiQuestionValidator questionValidator;
     private final AnswerSelfCheckService answerSelfCheckService;
@@ -32,31 +48,38 @@ public class AiPaperGeneratorService {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
-     * 根据用户要求生成试卷题目（HEAVY级别）
-     * @param prompt 用户要求，如"生成10道Java基础单选题"
-     * @param studentId 创建者ID（用于标记题目创建者）
-     * @return 生成结果，包含 title 和 questions 列表
+     * 兼容旧调用：不与已有题库比对。
      */
     public GenerateResult generatePaper(String prompt, Long studentId) {
-        log.info("开始AI生成试卷: prompt={}, studentId={}", prompt, studentId);
+        return generatePaper(prompt, studentId, Set.of());
+    }
+
+    /**
+     * 根据用户要求生成试卷题目（HEAVY 级别）。
+     *
+     * @param prompt           用户要求，如"生成 10 道 Java 基础单选题"
+     * @param studentId        创建者 ID
+     * @param existingContents 已有题库的题干指纹集合，用于避免重复出题
+     */
+    public GenerateResult generatePaper(String prompt, Long studentId, Set<String> existingContents) {
+        log.info("开始AI生成试卷: prompt={}, studentId={}, 已有题指纹={}",
+                prompt, studentId, existingContents == null ? 0 : existingContents.size());
 
         if (!llmRouter.isEnabled()) {
-            return GenerateResult.fail("AI功能未启用，请在application.yml中配置 app.ai.enabled=true");
+            return GenerateResult.fail("AI 功能未启用：请配置 AI_ENABLED=true 与 AI_API_KEY 后重启服务");
         }
 
         GenerateResult best = null;
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            GenerateResult current = generateOnce(prompt, studentId, attempt);
+            GenerateResult current = generateOnce(prompt, studentId, existingContents, attempt);
 
             if (!current.isSuccess()) {
-                // 生成失败也值得重试一次，但要把最后一次的错误暴露出去
                 best = current;
                 continue;
             }
             if (best == null || !best.isSuccess() || current.getRejectedCount() < best.getRejectedCount()) {
                 best = current;
             }
-            // 一次就干净，或者瑕疵在可接受范围内 —— 不必多花一次调用
             if (current.getRejectedCount() == 0 || current.getRejectRatio() <= RETRY_THRESHOLD) {
                 break;
             }
@@ -65,7 +88,7 @@ public class AiPaperGeneratorService {
         }
 
         if (best == null || !best.isSuccess()) {
-            return best != null ? best : GenerateResult.fail("生成失败");
+            return best != null ? best : GenerateResult.fail("生成失败，请稍后重试");
         }
 
         // 结构合格只代表格式对；再用重答比对筛一遍语义可疑的题目
@@ -74,23 +97,20 @@ public class AiPaperGeneratorService {
         return best;
     }
 
-    /**
-     * 执行一次生成：调模型 → 解析 → 结构校验。
-     *
-     * @param attempt 第几次尝试，重试时会追加约束提示
-     */
-    private GenerateResult generateOnce(String prompt, Long studentId, int attempt) {
+    private GenerateResult generateOnce(String prompt, Long studentId,
+                                        Set<String> existingContents, int attempt) {
         try {
             String systemPrompt = buildSystemPrompt();
             String userMessage = buildUserMessage(prompt);
             if (attempt > 1) {
                 userMessage = userMessage + """
 
-                        上一次生成中有题目结构不合格，本次请务必保证：
-                        1. 每个选项都有实际内容，且四个选项互不相同
+                        上一次生成中有题目未通过校验，本次请务必注意：
+                        1. 每个选项都有实际内容，四个选项互不相同
                         2. 单选题的 answer 只有一个字母
                         3. 多选题的 answer 至少包含两个字母
                         4. 判断题的 answer 只能是 A（正确）或 B（错误）
+                        5. 不要出现「以上都对」「以上都不对」这类选项
                         """;
             }
 
@@ -98,8 +118,7 @@ public class AiPaperGeneratorService {
             usrMsg.put("role", "user");
             usrMsg.put("content", userMessage);
 
-            // 使用HEAVY级别（高能力模型，更大max_tokens，更长timeout）
-            LlmRouter.LlmResult result = llmRouter.call(
+            LlmRouter.LlmResult result = llmRouter.callJson(
                     LlmRouter.TaskLevel.HEAVY,
                     List.of(usrMsg),
                     systemPrompt);
@@ -112,158 +131,210 @@ public class AiPaperGeneratorService {
             log.info("AI生成试卷完成(第{}次): model={}, elapsed={}ms, contentLen={}",
                     attempt, result.getUsedModel(), result.getElapsedMs(), response.length());
 
-            return parseGeneratedPaper(response, studentId);
+            return parseGeneratedPaper(response, studentId, prompt, existingContents);
 
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
             log.error("AI生成试卷失败: prompt={}", prompt, e);
-            return GenerateResult.fail("生成失败: " + e.getMessage());
+            return GenerateResult.fail("生成失败：" + e.getMessage());
         }
     }
 
     /**
-     * 构建系统提示词
+     * 系统提示词。
+     *
+     * <p>写提示词的原则：把校验器会拒绝的每一种情况，都在这里提前禁掉。
+     * 每拦下一次，就省下一次重试调用的钱。
      */
     private String buildSystemPrompt() {
         return """
-                你是一位专业的考试出题专家。你的任务是根据用户要求生成考试题目。
-                
-                你必须严格按照要求输出JSON格式，不要添加任何其他文字说明。
-                JSON格式如下：
-                ```json
+                你是资深命题教师，为一场在线考试出题。你的输出会被程序直接解析成试卷，
+                格式错一个字符整批作废，所以格式要求高于表达欲。
+
+                【输出格式】
+                只输出一个 JSON 对象，不要任何解释、不要 markdown 代码块。
                 {
-                  "title": "试卷标题",
+                  "title": "试卷标题（不超过 30 字）",
                   "questions": [
                     {
                       "type": 1,
-                      "content": "题目内容",
-                      "optionA": "选项A（单选/多选题必填）",
-                      "optionB": "选项B",
-                      "optionC": "选项C",
-                      "optionD": "选项D",
+                      "content": "题干",
+                      "optionA": "选项内容", "optionB": "选项内容",
+                      "optionC": "选项内容", "optionD": "选项内容",
                       "answer": "A",
-                      "analysis": "解析说明",
-                      "topic": "所属考点（若用户消息中给了考点清单，必须从中原样选一个）"
+                      "analysis": "解析，30-80 字，说明为什么选它、为什么不选其他",
+                      "difficulty": 2,
+                      "topic": "所属考点"
                     }
                   ]
                 }
-                ```
-                
-                题型规则：
-                - type=1: 单选题，answer为单个选项字母（A/B/C/D）
-                - type=2: 多选题，answer为逗号分隔的选项字母（如"A,B,C"）
-                - type=3: 判断题，answer为"A"（正确）或"B"（错误），optionA为"正确"，optionB为"错误"
-                
-                注意事项：
-                1. 题目内容要有实际意义，不能是占位符
-                2. 所有题目必须有明确唯一的正确答案
-                3. 解析要简洁但有助于理解
-                4. topic 用于把题目归到知识点上：用户消息里给出考点清单时，必须原样采用清单里的某一项，
-                   不得自创名称；没有给清单时留空字符串
-                5. 只输出JSON，不要包含markdown代码块标记或其他文字
+
+                【题型规则】
+                - type=1 单选：answer 恰好一个字母
+                - type=2 多选：answer 为两个及以上字母，逗号分隔，如 "A,C"
+                - type=3 判断：optionA 固定为"正确"，optionB 固定为"错误"，answer 只能写 "A" 或 "B"
+                - type=4 简答：不要选项字段，answer 写参考答案要点
+
+                【命题质量】
+                1. 题干必须自足：脱离上下文也能读懂，不出现"如图所示""见上文"
+                2. 四个选项互不相同，长度相近，不出现"以上都对/以上都不对/都不正确"
+                3. 干扰项要有迷惑性：来自常见误解，而不是一眼假的凑数项
+                4. 正确答案不能靠选项长度、语气或排除法猜出来
+                5. 题干不得暗示答案，不得出现"正确答案是"这类字眼
+                6. 同一套题内不得出现重复或近似的题目
+                7. 不要使用占位符（如"题目内容""选项A"），每个字段都必须是真实内容
+
+                【难度标注】
+                difficulty 取 1（简单）/ 2（中等）/ 3（困难），与题目实际难度相符：
+                简单＝记忆与直接套用，中等＝理解与简单应用，困难＝综合分析与易错辨析。
+
+                只输出 JSON。
                 """;
     }
 
-    /**
-     * 构建用户消息
-     */
     private String buildUserMessage(String prompt) {
-        return "请根据以下要求生成考试题目：\n" + prompt +
-                "\n\n请直接输出JSON，不要包含任何其他文字。";
+        return "请根据以下要求生成考试题目：\n" + prompt
+                + "\n\n请直接输出 JSON 对象，不要包含任何其他文字。";
     }
 
     /**
-     * 解析AI生成的JSON试卷
+     * 解析模型输出 → 归一化 → 去重 → 结构校验。
      */
-    private GenerateResult parseGeneratedPaper(String response, Long studentId) {
-        try {
-            // 尝试提取JSON（可能被markdown代码块包裹）
-            String jsonStr = extractJson(response);
-
-            JsonNode root = objectMapper.readTree(jsonStr);
-
-            String title = root.path("title").asText("AI生成试卷");
-            JsonNode questionsNode = root.path("questions");
-
-            if (!questionsNode.isArray() || questionsNode.size() == 0) {
-                return GenerateResult.fail("AI未能生成有效的题目，请重新尝试或调整要求");
-            }
-
-            List<Map<String, Object>> questions = new ArrayList<>();
-            for (JsonNode qNode : questionsNode) {
-                Map<String, Object> question = new HashMap<>();
-                int type = qNode.path("type").asInt(1);
-                question.put("type", type);
-                question.put("content", qNode.path("content").asText(""));
-                question.put("optionA", getTextOrDefault(qNode, "optionA", ""));
-                question.put("optionB", getTextOrDefault(qNode, "optionB", ""));
-                question.put("optionC", getTextOrDefault(qNode, "optionC", ""));
-                question.put("optionD", getTextOrDefault(qNode, "optionD", ""));
-                question.put("answer", qNode.path("answer").asText(""));
-                question.put("analysis", getTextOrDefault(qNode, "analysis", "暂无解析"));
-                question.put("topic", qNode.path("topic").asText(""));
-                question.put("score", 10);
-                question.put("difficulty", 2);
-                question.put("creatorId", studentId);
-
-                // 基本校验
-                if (question.get("content").toString().isEmpty()) {
-                    continue; // 跳过空题目
-                }
-
-                questions.add(question);
-            }
-
-            if (questions.isEmpty()) {
-                return GenerateResult.fail("解析题目失败，未获得有效题目");
-            }
-
-            // 结构校验：不合格的题必须剔除，不能带着错答案进试卷
-            AiQuestionValidator.Report report = questionValidator.validate(questions);
-            if (report.accepted().isEmpty()) {
-                return GenerateResult.fail("AI 生成的题目均未通过校验（选项缺失/答案格式错误），请调整要求后重试");
-            }
-
-            log.info("成功解析AI生成试卷: title={}, 合格={}/{}, 警告={}",
-                    title, report.accepted().size(), report.total(), report.warnings().size());
-            return GenerateResult.success(title, report.accepted(), report);
-
-        } catch (Exception e) {
-            log.error("解析AI生成试卷JSON失败: {}", response.substring(0, Math.min(200, response.length())), e);
-            return GenerateResult.fail("解析AI生成内容失败，请重新尝试");
+    private GenerateResult parseGeneratedPaper(String response, Long studentId,
+                                               String prompt, Set<String> existingContents) {
+        JsonNode root = LlmJson.extractObject(response);
+        if (root == null) {
+            log.warn("AI 输出无法解析为 JSON，前 200 字：{}", abbreviate(response));
+            return GenerateResult.fail("AI 返回的内容不是有效的 JSON，请重试");
         }
+
+        String title = root.path("title").asText("AI 生成试卷");
+        JsonNode questionsNode = root.path("questions");
+        if (!questionsNode.isArray() || questionsNode.isEmpty()) {
+            return GenerateResult.fail("AI 未返回任何题目，请调整要求后重试");
+        }
+
+        List<Map<String, Object>> questions = new ArrayList<>();
+        int normalizedCount = 0;
+        int duplicateCount = 0;
+        Set<String> batchFingerprints = new HashSet<>();
+        Set<String> bankFingerprints = existingContents == null ? Set.of() : existingContents;
+
+        for (JsonNode qNode : questionsNode) {
+            int type = qNode.path("type").asInt(1);
+            String content = qNode.path("content").asText("").trim();
+            if (content.isEmpty()) {
+                continue;
+            }
+
+            // 与已有题库、同批其它题比对，避免重复出题
+            String fingerprint = fingerprint(content);
+            if (bankFingerprints.contains(fingerprint) || !batchFingerprints.add(fingerprint)) {
+                duplicateCount++;
+                continue;
+            }
+
+            String rawAnswer = qNode.path("answer").asText("");
+            String normalized = AiAnswerNormalizer.normalize(type, rawAnswer);
+            if (normalized != null && !normalized.equals(rawAnswer)) {
+                normalizedCount++;
+            }
+
+            Map<String, Object> question = new HashMap<>();
+            question.put("type", type);
+            question.put("content", content);
+            question.put("optionA", text(qNode, "optionA"));
+            question.put("optionB", text(qNode, "optionB"));
+            question.put("optionC", text(qNode, "optionC"));
+            question.put("optionD", text(qNode, "optionD"));
+            // 归一化失败时保留原文，交给结构校验剔除并给出可读原因
+            question.put("answer", normalized != null ? normalized : rawAnswer);
+            question.put("analysis", textOrDefault(qNode, "analysis", "暂无解析"));
+            question.put("topic", qNode.path("topic").asText(""));
+            question.put("difficulty", clampDifficulty(qNode.path("difficulty").asInt(2)));
+            question.put("score", 10);
+            question.put("creatorId", studentId);
+
+            questions.add(question);
+        }
+
+        if (questions.isEmpty()) {
+            return GenerateResult.fail(duplicateCount > 0
+                    ? "生成的题目与已有题库重复，请换个考点或要求后重试"
+                    : "解析后未获得有效题目");
+        }
+
+        AiQuestionValidator.Report report = questionValidator.validate(questions);
+        if (report.accepted().isEmpty()) {
+            return GenerateResult.fail("AI 生成的题目均未通过校验（选项缺失或答案格式错误），请调整要求后重试");
+        }
+
+        GenerateResult result = GenerateResult.success(title, report.accepted(), report);
+        result.normalizedCount = normalizedCount;
+        result.duplicateCount = duplicateCount;
+        result.expectedCount = parseExpectedCount(prompt);
+        result.applyShortfallWarning();
+
+        log.info("解析完成: title={}, 合格={}/{}, 归一化={}, 去重={}, 期望={}",
+                title, report.accepted().size(), report.total(),
+                normalizedCount, duplicateCount, result.expectedCount);
+
+        return result;
+    }
+
+    /** 难度只接受 1-3，越界归到中等，避免脏值进库 */
+    private int clampDifficulty(int value) {
+        return (value >= 1 && value <= 3) ? value : 2;
     }
 
     /**
-     * 从可能的markdown代码块中提取JSON
+     * 题干指纹：去掉空白、标点、大小写差异，用于判重。
+     *
+     * <p>不追求严格等价，只求「明显是同一道题」能识别出来。
+     * 宁可漏判（多一道重复题），也不要误判（把两道不同的题当成重复删掉）。
      */
-    private String extractJson(String text) {
-        // 去掉 ```json 和 ``` 标记
-        String cleaned = text.trim();
-        if (cleaned.startsWith("```")) {
-            int firstNewline = cleaned.indexOf('\n');
-            if (firstNewline > 0) {
-                cleaned = cleaned.substring(firstNewline + 1);
-            }
+    static String fingerprint(String content) {
+        if (content == null) {
+            return "";
         }
-        if (cleaned.endsWith("```")) {
-            cleaned = cleaned.substring(0, cleaned.length() - 3);
-        }
-        // 去掉可能的 ```json 开头
-        cleaned = cleaned.replaceFirst("^```json\\s*", "");
-        cleaned = cleaned.replaceFirst("^```\\s*", "");
-        cleaned = cleaned.replaceAll("\\s*```\\s*$", "");
-        return cleaned.trim();
+        return content.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s\\p{Punct}，。！？；：、“”‘’（）【】《》…—]", "");
     }
 
-    private String getTextOrDefault(JsonNode node, String field, String defaultVal) {
+    /** 从用户要求里读期望题数；读不到返回 0（表示不核对） */
+    static int parseExpectedCount(String prompt) {
+        if (prompt == null) {
+            return 0;
+        }
+        Matcher m = COUNT_PATTERN.matcher(prompt);
+        int max = 0;
+        while (m.find()) {
+            try {
+                max = Math.max(max, Integer.parseInt(m.group(1)));
+            } catch (NumberFormatException ignored) {
+                // 数字过大直接忽略
+            }
+        }
+        return max;
+    }
+
+    private String text(JsonNode node, String field) {
+        return textOrDefault(node, field, "");
+    }
+
+    private String textOrDefault(JsonNode node, String field, String defaultVal) {
         JsonNode f = node.path(field);
         return f.isMissingNode() || f.isNull() ? defaultVal : f.asText(defaultVal);
     }
 
+    private String abbreviate(String text) {
+        if (text == null) return "";
+        return text.length() <= 200 ? text : text.substring(0, 200) + "…";
+    }
+
     /**
-     * 生成结果封装
+     * 生成结果封装。
      */
     public static class GenerateResult {
         private boolean success;
@@ -277,9 +348,14 @@ public class AiPaperGeneratorService {
         private int rejectedCount;
         /** 剔除比例 */
         private double rejectRatio;
-        /** 校验阶段的非致命问题 */
-        private List<String> warnings = List.of();
-        /** 重答比对后答案存疑的题目下标（0 基） */
+        /** 答案写法被归一化的题数 */
+        private int normalizedCount;
+        /** 因重复被跳过的题数 */
+        private int duplicateCount;
+        /** 用户要求的题数，0 表示没提数量 */
+        private int expectedCount;
+
+        private List<String> warnings = new ArrayList<>();
         private List<Integer> suspectIndexes = List.of();
 
         public static GenerateResult success(String title,
@@ -292,7 +368,7 @@ public class AiPaperGeneratorService {
             r.generatedCount = report.total();
             r.rejectedCount = report.rejected().size();
             r.rejectRatio = report.rejectRatio();
-            r.warnings = report.warnings();
+            r.warnings = new ArrayList<>(report.warnings());
             return r;
         }
 
@@ -301,6 +377,25 @@ public class AiPaperGeneratorService {
             r.success = false;
             r.error = error;
             return r;
+        }
+
+        /**
+         * 题目数量不足时明确告知。
+         *
+         * <p>悄悄按实际数量出卷是最糟的处理方式：学生拿到一张少了两题的卷子，
+         * 老师也不知道为什么。
+         */
+        private void applyShortfallWarning() {
+            if (expectedCount > 0 && questions != null && questions.size() < expectedCount) {
+                warnings.add("要求生成 " + expectedCount + " 道，实际合格 " + questions.size()
+                        + " 道（其余因格式或重复被剔除）");
+            }
+            if (normalizedCount > 0) {
+                warnings.add(normalizedCount + " 道题的答案写法已自动规范化");
+            }
+            if (duplicateCount > 0) {
+                warnings.add(duplicateCount + " 道题因与已有题库重复被跳过");
+            }
         }
 
         /** 记录语义存疑的题目，并把可读提示追加到警告里 */
@@ -327,6 +422,9 @@ public class AiPaperGeneratorService {
         public int getGeneratedCount() { return generatedCount; }
         public int getRejectedCount() { return rejectedCount; }
         public double getRejectRatio() { return rejectRatio; }
+        public int getNormalizedCount() { return normalizedCount; }
+        public int getDuplicateCount() { return duplicateCount; }
+        public int getExpectedCount() { return expectedCount; }
         public List<String> getWarnings() { return warnings; }
         public List<Integer> getSuspectIndexes() { return suspectIndexes; }
     }
