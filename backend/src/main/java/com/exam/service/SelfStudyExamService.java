@@ -216,9 +216,19 @@ public class SelfStudyExamService {
             throw new BusinessException("该考试已生成或正在处理中");
         }
 
-        // 调用AI生成题目
+        // 调用AI生成题目：把该学生已有的题指纹传进去，避免重复出他做过的题
+        Set<String> existingFingerprints = questionMapper.selectList(
+                        new LambdaQueryWrapper<Question>()
+                                .select(Question::getContent)
+                                .eq(Question::getCreatorId, studentId))
+                .stream()
+                .map(q -> AiPaperGeneratorService.fingerprint(q.getContent()))
+                .filter(fp -> !fp.isEmpty())
+                .collect(Collectors.toSet());
+
         AiPaperGeneratorService.GenerateResult result =
-                aiPaperGeneratorService.generatePaper(exam.getGeneratePrompt(), studentId);
+                aiPaperGeneratorService.generatePaper(
+                        exam.getGeneratePrompt(), studentId, existingFingerprints);
 
         if (!result.isSuccess()) {
             // 生成失败，标记状态
@@ -261,7 +271,10 @@ public class SelfStudyExamService {
         // 创建试卷
         Paper paper = new Paper();
         paper.setTitle(result.getTitle());
-        paper.setDescription("AI自动生成 - " + exam.getGeneratePrompt());
+        String warnings = result.getWarnings().isEmpty()
+                ? ""
+                : "（" + String.join("；", result.getWarnings()) + "）";
+        paper.setDescription("AI自动生成 - " + exam.getGeneratePrompt() + warnings);
         paper.setTotalScore(totalScore);  // BUG-05修复：直接用 totalScore=100，不是 perScore*size
         paper.setPassScore(60);
         paper.setQuestionCount(questions.size());

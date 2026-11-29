@@ -89,6 +89,10 @@ app:
     default-api-url: ${AI_API_URL:https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions}
     default-api-key: ${AI_API_KEY:}
     default-timeout: 60
+    # 429 / 5xx / 超时的重试次数（不含首次）。0 = 不重试
+    retries: 2
+    # 出卷等结构化任务强制 JSON 输出；模型不支持时自动降级一次
+    json-mode: true
     # 轻量级：错题讲解、简单问答（快速响应）
     # 不配model则继承default-model，用完免费额度换个模型名就行
     light:
@@ -103,7 +107,8 @@ app:
     # 高能力：生成试卷、AI分类分析（保证质量）
     heavy:
       max-tokens: 4096
-      temperature: 0.8
+      # 出卷需要稳定、可复现，温度比对话低；0.8 容易在选项间"发挥"
+      temperature: 0.6
       timeout: 300
   # 视频证据配置
   video:

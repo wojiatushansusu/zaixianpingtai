@@ -231,6 +231,62 @@ curl -X POST "http://localhost:8088/api/admin/exams/recalculate-scores?dryRun=fa
 
 > 默认 `dryRun=true`，因为它会改写成绩。别跳过干跑直接落库。
 
+## AI 出题这条链路
+
+出卷不是「把提示词丢给模型，拿回 JSON」那么简单。模型给的东西要过四道关，
+每一道都在挡一类具体的坏结果：
+
+| 关口 | 挡什么 | 实现 |
+|---|---|---|
+| 解析 | 输出前后带废话、被 markdown 包裹 | `LlmJson` 按括号配对截取（不是简单去 ```） |
+| 归一化 | 答案写成 `true`/`正确`/`AC`/`a，c` | `AiAnswerNormalizer` 转成 `A` / `A,C` |
+| 去重 | 同批重复、与学生做过的题重复 | 题干指纹（去空白标点后比对） |
+| 结构校验 | 选项缺失、答案指向不存在的选项、占位符 | `AiQuestionValidator` |
+
+过完这四关还有一道语义自检：让模型**不看答案**重做一遍，两次答案不一致的题标为「存疑」，
+在返回里提示人工核验。自检不能证明答案正确，只能把可疑的挑出来。
+
+### 几个刻意的设计
+
+- **数量不足会明说**：要求 10 道、合格 7 道时，返回 `warnings` 里写明「要求 10 道，实际合格 7 道」，
+  不做「悄悄按 7 道出卷」——学生拿到少两题的卷子比报错更糟
+- **归一化失败不猜**：答案既不是字母也不是 true/false，就原样交给校验器剔除，
+  不去猜"它大概想说什么"。宁可少一道题，也不能让错答案进试卷
+- **重试有边界**：429 / 5xx / 超时才重试（指数退避，上限 4 秒），401/400 不重试，
+  因为重试也是同样结果，只是白花钱
+
+### 百炼（DashScope）配置
+
+```bash
+AI_ENABLED=true
+AI_API_KEY=sk-xxxxxxxx
+# 可选：换模型。未单独配置的级别都继承 default-model
+# AI_API_URL=https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
+```
+
+```yaml
+app:
+  ai:
+    default-model: qwen3.7-plus   # 出卷用 heavy 级别，也继承这个
+    retries: 2                    # 429/5xx/超时重试次数
+    json-mode: true               # 出卷强制 JSON；模型不支持会自动降级一次
+    heavy:
+      temperature: 0.6            # 出卷要稳，比对话低
+      max-tokens: 4096
+      timeout: 300
+```
+
+### AI 助手接口
+
+前端有个常驻的助手抽屉，此前调用的后端接口**并不存在**（`SecurityConfig` 放行了
+`/ai-assistant/**`，但没有控制器），点「AI 讲解」实际是 404。现已补上：
+
+| 接口 | 作用 |
+|---|---|
+| `GET /api/ai-assistant/status` | 返回 `{enabled, provider}`，前端据此显示「已就绪」 |
+| `POST /api/ai-assistant/chat` | 讲题（传 `questionContext`）或自由问答（传 `messages`） |
+| `POST /api/ai-assistant/command` | 自然语言指令：**暂未开放**，如实返回说明，不假装听懂 |
+
 ## 工程护栏
 
 CI 里有两道静态检查，都不需要数据库、秒级完成。它们拦的是**开发期完全静默、
