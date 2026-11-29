@@ -162,8 +162,10 @@ public class LlmRouter {
         if (!enabled) {
             return LlmResult.fail("AI 功能未启用：请在环境变量中设置 AI_ENABLED=true");
         }
+        // 不强制要求 key：本地 Ollama、内网网关本来就不需要鉴权，
+        // 硬拦会把原本能跑的环境直接判死。真的缺 key 时，401 会由 translateError 说清楚。
         if (defaultApiKey == null || defaultApiKey.isBlank() || defaultApiKey.startsWith("${")) {
-            return LlmResult.fail("AI 功能已启用但未配置 AI_API_KEY，请在环境变量中填写后再试");
+            log.warn("未配置 AI_API_KEY，将以无鉴权方式调用；若服务端要求鉴权，会返回 401");
         }
 
         ModelConfig config = resolveConfig(level);
@@ -177,7 +179,7 @@ public class LlmRouter {
 
         for (int attempt = 1; attempt <= attempts; attempt++) {
             try {
-                String content = doCall(config, messages, systemPrompt, useJson);
+                String content = callOnce(config, messages, systemPrompt, useJson);
                 long elapsed = System.currentTimeMillis() - start;
                 log.info("LLM调用成功: level={}, model={}, attempt={}, elapsed={}ms, contentLen={}",
                         level, config.model, attempt, elapsed, content.length());
@@ -190,15 +192,6 @@ public class LlmRouter {
                 return LlmResult.fail(lastError);
 
             } catch (Exception e) {
-                // JSON 模式不被支持时，降级为普通模式重试一次
-                if (useJson && isBadRequest(e)) {
-                    log.warn("模型不支持 JSON 模式，降级重试: {}", e.getMessage());
-                    useJson = false;
-                    attempt--;   // 这次不算数
-                    attempts = Math.min(attempts + 1, retries + 2);
-                    continue;
-                }
-
                 lastError = translateError(e);
                 boolean retryable = isRetryable(e);
 
@@ -216,6 +209,25 @@ public class LlmRouter {
         }
 
         return LlmResult.fail(lastError != null ? lastError : "AI 服务调用失败");
+    }
+
+    /**
+     * 单次调用。JSON 模式被拒（400）时，在本次调用内降级为普通模式再试一次。
+     *
+     * <p>把降级放在这里而不是重试循环里，是为了不污染重试预算——
+     * 否则「降级一次」会被算作一次失败重试，等于模型不支持 JSON 时少了一次真正的重试机会。
+     */
+    private String callOnce(ModelConfig config, List<Map<String, String>> messages,
+                            String systemPrompt, boolean jsonMode) throws Exception {
+        try {
+            return doCall(config, messages, systemPrompt, jsonMode);
+        } catch (Exception e) {
+            if (jsonMode && isBadRequest(e)) {
+                log.warn("模型不支持 JSON 模式（{}），降级为普通模式重试", e.getMessage());
+                return doCall(config, messages, systemPrompt, false);
+            }
+            throw e;
+        }
     }
 
     /**
@@ -395,8 +407,14 @@ public class LlmRouter {
         String content = msgNode.path("content").asText("");
 
         if (content == null || content.isBlank()) {
-            // 思维链模型可能只在 reasoning 里有内容。那是思考过程，不是答案，
-            // 当作正文返回会让解析层拿到一堆散文并报"格式错误"，掩盖真正的原因。
+            // 思维链模型（如 qwen3 本地版）有时只把结果写进 reasoning，content 为空。
+            // 直接取 reasoning 当正文会让解析层拿到一堆散文；但完全不用又会把能跑的环境判死。
+            // 折中：只有当 reasoning 里确实含 JSON 结构时才采用，否则如实报错。
+            String reasoning = msgNode.path("reasoning").asText("");
+            if (looksLikeStructured(reasoning)) {
+                log.warn("content 为空，改用 reasoning 中的结构化内容（长度 {}）", reasoning.length());
+                return reasoning;
+            }
             String finishReason = root.path("choices").path(0).path("finish_reason").asText("");
             throw new BusinessException("AI 返回内容为空"
                     + (finishReason.isEmpty() ? "" : "（finish_reason=" + finishReason + "）")
@@ -404,6 +422,15 @@ public class LlmRouter {
         }
 
         return content;
+    }
+
+    /** reasoning 里是否含有可用的结构化答案（JSON 对象或数组） */
+    static boolean looksLikeStructured(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        return (text.contains("{") && text.contains("}"))
+                || (text.contains("[") && text.contains("]"));
     }
 
     private void sleepQuietly(long millis) {
