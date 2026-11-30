@@ -93,6 +93,18 @@ class LlmRouterPolicyTest {
         assertTrue(msg.contains("model not found"), msg);
     }
 
+    // ==================== reasoning 兜底 ====================
+
+    @Test
+    @DisplayName("reasoning 含 JSON 时才当作答案兜底")
+    void reasoningFallbackOnlyWhenStructured() {
+        assertTrue(LlmRouter.looksLikeStructured("答案是 {\"answer\":\"A\"}"));
+        assertTrue(LlmRouter.looksLikeStructured("[\"A\",\"B\"]"));
+        assertFalse(LlmRouter.looksLikeStructured("我先分析题意，再排除干扰项……"));
+        assertFalse(LlmRouter.looksLikeStructured(""));
+        assertFalse(LlmRouter.looksLikeStructured(null));
+    }
+
     @Test
     @DisplayName("5xx 与超时给出可操作的提示")
     void translateServerAndTimeout() {
